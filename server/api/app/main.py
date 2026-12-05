@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from app import reaper
 from app.config import ServerConfig, load_config
 from app.db import STAGE_KINDS, Base, engine, init_engine
+from app.mcp_server import mcp_http_app, mcp_lifespan
 from app.routes import presets, recordings, regenerate, search, settings, tags, vault
 from app.routes import profiles as profiles_route
 
@@ -44,15 +45,19 @@ cfg: ServerConfig = load_config()
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    # Abandoned-upload reaper: fails `uploading` rows idle past
-    # cfg.upload_ttl_hours (sweeps once at startup, then periodically).
-    task = asyncio.create_task(reaper.reaper_loop(cfg.upload_ttl_hours))
-    try:
-        yield
-    finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+    # MCP streamable-HTTP session manager: a mounted sub-app's own
+    # lifespan never fires, so the host enters it here (the manager is
+    # created at import time of app.mcp_server, see mcp_http_app).
+    async with mcp_lifespan():
+        # Abandoned-upload reaper: fails `uploading` rows idle past
+        # cfg.upload_ttl_hours (sweeps once at startup, then periodically).
+        task = asyncio.create_task(reaper.reaper_loop(cfg.upload_ttl_hours))
+        try:
+            yield
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(title="Transcriptor API", lifespan=_lifespan)
@@ -238,3 +243,13 @@ async def health() -> dict[str, str]:
     # APP_VERSION is a docker build-arg (release tag, e.g. "v0.31.0") set
     # in the image ENV; local uvicorn runs without it report "dev".
     return {"status": "ok", "version": os.environ.get("APP_VERSION", "dev")}
+
+
+# MCP notes-search sub-app: mounted at the very END, after every route
+# (including /health above) — Starlette matches routes in order and this
+# Mount catches everything left, so anything below it would be shadowed.
+# The sub-app serves exactly one endpoint, /mcp (streamable HTTP,
+# stateless + JSON). /mcp is not in PUBLIC_PATHS, so the bearer
+# middleware already guards it: agents send the same TRANSCRIPTER_TOKEN
+# header. Unknown paths now 404 from the sub-app instead of FastAPI.
+app.mount("/", mcp_http_app)

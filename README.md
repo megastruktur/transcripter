@@ -682,6 +682,37 @@ Quick check:
 curl -s -H "Authorization: Bearer $TRANSCRIPTER_TOKEN" http://localhost:8090/recordings
 ```
 
+### MCP: agent search (`/mcp`)
+
+The same API process speaks Model Context Protocol at `/mcp` (streamable
+HTTP, stateless, JSON responses — one bearer-guarded endpoint like every
+other route), so agents can search the notes without REST plumbing.
+Read-only tools over the same primitives as the HTTP routes:
+
+| Tool            | What it does                                                             |
+| --------------- | ------------------------------------------------------------------------ |
+| `search_notes`  | semantic KNN over transcript segments — global cross-tag or `tag`-scoped, optional `type` (pipeline slug) filter; every hit carries the source tag, `recording_id`, speaker/timestamps, snippet, distance + the recording's `type`, `tags`, `recorded_at` |
+| `list_tags`     | tag groups (recordings counts, registry state, per-tag context)           |
+| `list_types`    | pipelines: distinct `recordings.type` counts joined with the profiles registry (`null` = built-in default pipeline) |
+| `get_note`      | one recording's catalog row + exported vault note + transcript            |
+
+Typical loop: `search_notes` → `get_note` with a hit's `recording_id`.
+Search requires built indexes (new recordings index automatically; old
+ones: `docker compose exec worker python -m worker.backfill_index`).
+
+Agent/planner profile config (hermes, Claude Code, or any MCP client):
+
+```json
+{
+  "mcpServers": {
+    "transcripter-notes": {
+      "url": "http://<server-LAN-IP>:8090/mcp",
+      "headers": { "Authorization": "Bearer <TRANSCRIPTER_TOKEN>" }
+    }
+  }
+}
+```
+
 ## End-to-end smoke test
 
 ```bash
