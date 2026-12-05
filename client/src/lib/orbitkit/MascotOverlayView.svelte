@@ -110,9 +110,10 @@
 </div>
 
 <style>
-  /* Overlay fills the 288×288 mascot window so the RadialMenu origin can sit
-     at the window centre: an arc (radius 92 + item 44) from the old corner
-     origin (0,76) fell outside the window (x < 0). */
+  /* Overlay fills the content-sized mascot window (windowFit:
+     max(mascot size, 2 * (radius + item size)) + 16) so the RadialMenu
+     origin can sit at the window centre: an arc from the old corner origin
+     fell outside the window (x < 0). */
   .mascot-overlay {
     position: fixed;
     inset: 0;
