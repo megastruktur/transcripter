@@ -700,7 +700,29 @@ Typical loop: `search_notes` → `get_note` with a hit's `recording_id`.
 Search requires built indexes (new recordings index automatically; old
 ones: `docker compose exec worker python -m worker.backfill_index`).
 
-Agent/planner profile config (hermes, Claude Code, or any MCP client):
+Agent/planner profile config — Hermes uses an `mcp_servers:` YAML
+mapping (official reference: `website/docs/reference/mcp-config-reference.md`
+in NousResearch/hermes-agent), not the Claude-style `mcpServers` JSON.
+In the planner profile's `config.yaml`:
+
+```yaml
+mcp_servers:
+  transcripter-notes:
+    url: "http://<server-LAN-IP>:8090/mcp"
+    headers:
+      Authorization: "Bearer ${TRANSCRIPTER_TOKEN}"
+```
+
+`${TRANSCRIPTER_TOKEN}` resolves from the profile's secret scope — put
+the actual value in the profile's `.env` (e.g. `~/.hermes/.env`), never
+inline it in the config. An unset variable fails the connect closed
+with the variable named (a literal `${VAR}` in a header is a guaranteed
+401). After deploying the API, verify from the planner profile: tool
+discovery shows `search_notes`/`list_tags`/`list_types`/`get_note` and a
+real query returns hits.
+
+Other MCP clients take the same endpoint in their native shape, e.g.
+Claude-style JSON:
 
 ```json
 {

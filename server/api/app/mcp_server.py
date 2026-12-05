@@ -44,11 +44,12 @@ from app.embeddings import embed_query, expected_index_meta
 from app.routes.profiles import _list_profiles
 from app.routes.tags import _normalize_tag, _tag_exists, _validate_tag
 from app.semantic_index import (
+    index_path,
     index_status,
     iter_indexes,
-    knn_search,
     knn_search_path,
     read_index_meta,
+    segment_count,
 )
 from app.vault import scan_recording_folders, vault_meta_artifact
 
@@ -151,6 +152,9 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
     source tag, recording_id, session_title, speaker, ts_start/ts_end,
     snippet, distance, plus the recording's type, tags and recorded_at
     from the catalog. Feed recording_id into get_note for the full text.
+    The type/tag filters widen the scanned candidate window until k
+    matches are found or the index is exhausted (bounded by the vec0
+    KNN limit of 4096 candidates per index).
     """
     q = (query or "").strip()
     if not q:
@@ -168,11 +172,6 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
         raise ToolError("embedding backend unavailable")
 
     expected = expected_index_meta(CFG)
-    # Post-filters (type) can drop hits, so KNN wider than k — cheap over
-    # vec0, keeps k meaningful when a filter is applied.
-    candidate_k = min(k * 4, 200)
-    hits: list[dict] = []
-
     if tag is not None:
         norm = _normalize_tag(tag)
         _validate_tag(norm)
@@ -191,9 +190,8 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
                 f"backend/model ({status['meta']}); re-index with `docker compose "
                 "exec worker python -m worker.backfill_index`"
             )
-        for h in knn_search(CFG.vault.path, norm, query_vec, k=candidate_k):
-            h["tag"] = norm
-            hits.append(h)
+        indexes: list[tuple[str, Path]] = [(norm, index_path(CFG.vault.path, norm))]
+        total = status["segments"]
     else:
         indexes = iter_indexes(CFG.vault.path)
         if not indexes:
@@ -202,6 +200,21 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
                 "index automatically; run `docker compose exec worker python -m "
                 "worker.backfill_index` for old ones)"
             )
+        total = sum(segment_count(p) for _, p in indexes)
+
+    # Filters can drop candidates, so the KNN window starts wider than k
+    # and EXPANDS until it yields k matches or the universe is exhausted
+    # (a lone far target behind hundreds of near wrong-type segments must
+    # still be found). sqlite-vec caps a single KNN at 4096 candidates
+    # (LIMIT/k = ? on every MATCH query), so exhaustion for oversized
+    # indexes is bounded by that — far beyond any single tag here.
+    _VEC0_KNN_MAX = 4096
+    cap = min(total, _VEC0_KNN_MAX)
+    candidate_k = min(max(k * 4, 200), cap)
+    meta_by_id: dict[str, dict] = {}
+    out: list[dict] = []
+    while True:
+        hits: list[dict] = []
         for slug, path in indexes:
             meta = read_index_meta(path)
             if any(meta.get(key) != value for key, value in expected.items()):
@@ -220,32 +233,37 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
                 _LOG.warning("mcp search: skipping unreadable index %s", path, exc_info=True)
                 continue
 
-    hits.sort(key=lambda h: h["distance"])
-    meta_by_id = _catalog_meta({h["recording_id"] for h in hits})
-    out: list[dict] = []
-    for h in hits:
-        extra = meta_by_id.get(
-            h["recording_id"], {"type": None, "tags": [], "recorded_at": None}
-        )
-        if type is not None and extra["type"] != type:
-            continue
-        out.append(
-            {
-                "tag": h["tag"],
-                "recording_id": h["recording_id"],
-                "session_title": h["session_title"],
-                "ts_start": h["ts_start"],
-                "ts_end": h["ts_end"],
-                "speaker": h["speaker"],
-                "snippet": h["text"],
-                "distance": h["distance"],
-                "type": extra["type"],
-                "tags": extra["tags"],
-                "recorded_at": extra["recorded_at"],
-            }
-        )
-        if len(out) >= k:
+        hits.sort(key=lambda h: h["distance"])
+        new_ids = {h["recording_id"] for h in hits} - meta_by_id.keys()
+        if new_ids:
+            meta_by_id.update(_catalog_meta(new_ids))
+        out = []
+        for h in hits:
+            extra = meta_by_id.get(
+                h["recording_id"], {"type": None, "tags": [], "recorded_at": None}
+            )
+            if type is not None and extra["type"] != type:
+                continue
+            out.append(
+                {
+                    "tag": h["tag"],
+                    "recording_id": h["recording_id"],
+                    "session_title": h["session_title"],
+                    "ts_start": h["ts_start"],
+                    "ts_end": h["ts_end"],
+                    "speaker": h["speaker"],
+                    "snippet": h["text"],
+                    "distance": h["distance"],
+                    "type": extra["type"],
+                    "tags": extra["tags"],
+                    "recorded_at": extra["recorded_at"],
+                }
+            )
+            if len(out) >= k:
+                break
+        if len(out) >= k or candidate_k >= cap:
             break
+        candidate_k = min(candidate_k * 4, cap)
     return {"query": q, "tag": _normalize_tag(tag) if tag is not None else None, "type": type, "k": k, "hits": out}
 
 

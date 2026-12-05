@@ -116,6 +116,23 @@ def index_status(transcripts_root: Path, tag: str) -> dict[str, Any] | None:
         db.close()
 
 
+def segment_count(path: Path) -> int:
+    """Number of indexed segments in one index file (0 when the file or
+    its meta table is unreadable) — the read-side bound used by filtered
+    MCP search to know when a candidate expansion has exhausted an
+    index. Per-file, unlike ``index_status``: no tag needed."""
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return 0
+    try:
+        return int(db.execute("SELECT count(*) FROM segments_meta").fetchone()[0])
+    except sqlite3.Error:
+        return 0
+    finally:
+        db.close()
+
+
 def iter_indexes(transcripts_root: Path) -> list[tuple[str, Path]]:
     """Every index file under ``<transcripts>/indexes/`` as
     ``(slug, path)``, sorted by slug — the global search's universe.

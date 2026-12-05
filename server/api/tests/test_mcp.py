@@ -285,6 +285,57 @@ def test_search_type_filter(search_env) -> None:
     assert out["type"] == "ttrpg"
 
 
+# ---------- type filter must exhaust the index (review REJECT #1) ----------
+
+
+@pytest.mark.parametrize("k", [1, 10, 50])
+def test_search_type_filter_exhausts_tagged_index(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, k: int
+) -> None:
+    """Many NEAR wrong-type segments must not hide a lone far target of
+    the requested pipeline: the candidate window expands until the match
+    is found or the index is exhausted (review probe: k*4 candidates all
+    `meeting` → old code returned [] for every k)."""
+    c, mcp_server = client
+    transcripts = tmp_path / "transcripts"
+    _patch_search_env(c, mcp_server, monkeypatch, transcripts)
+    _mk_recording("near-meeting", "Meeting", ["shared"], type="meeting")
+    _mk_recording("target-ttrpg", "Session", ["shared"], type="ttrpg")
+    rows = [
+        ("near-meeting", "Meeting", float(i), float(i + 1), "spk_0", "near wrong pipeline", list(_QVEC))
+        for i in range(k * 4)
+    ]
+    rows.append(
+        ("target-ttrpg", "Session", 0.0, 1.0, "spk_0", "only requested pipeline", [-v for v in _QVEC])
+    )
+    _build_index(transcripts, "shared", rows=rows)
+
+    out = call_tool(c, "search_notes", {"query": "session", "k": k, "tag": "shared", "type": "ttrpg"})
+    assert [h["recording_id"] for h in out["hits"]] == ["target-ttrpg"]
+    assert out["hits"][0]["type"] == "ttrpg"
+
+
+def test_search_type_filter_exhausts_global_index(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Same exhaustion rule for the global cross-tag path."""
+    c, mcp_server = client
+    transcripts = tmp_path / "transcripts"
+    _patch_search_env(c, mcp_server, monkeypatch, transcripts)
+    _mk_recording("near-meeting", "Meeting", ["meeting"], type="meeting")
+    _mk_recording("target-ttrpg", "Session", ["pathfinder"], type="ttrpg")
+    rows = [
+        ("near-meeting", "Meeting", float(i), float(i + 1), "spk_0", "near wrong pipeline", list(_QVEC))
+        for i in range(40)
+    ]
+    target = ("target-ttrpg", "Session", 0.0, 1.0, "spk_0", "only requested pipeline", [-v for v in _QVEC])
+    _build_index(transcripts, "meeting", rows=rows)
+    _build_index(transcripts, "pathfinder", rows=[target])
+
+    out = call_tool(c, "search_notes", {"query": "session", "k": 10, "type": "ttrpg"})
+    assert [h["recording_id"] for h in out["hits"]] == ["target-ttrpg"]
+
+
 def test_search_unknown_tag_errors(search_env) -> None:
     c = search_env["client"]
     message = tool_error(c, "search_notes", {"query": "x", "tag": "nope"})
