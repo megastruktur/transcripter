@@ -48,8 +48,9 @@ from app.semantic_index import (
     index_status,
     iter_indexes,
     knn_search_path,
+    knn_search_rowids,
     read_index_meta,
-    segment_count,
+    segment_rowids_for,
 )
 from app.vault import scan_recording_folders, vault_meta_artifact
 
@@ -136,6 +137,18 @@ def _catalog_meta(recording_ids: set[str]) -> dict[str, dict]:
         gen.close()
 
 
+def _recording_ids_of_type(rtype: str) -> set[str]:
+    """Catalog ids of every recording routed to this pipeline. ``type``
+    is a property of the RECORDING, so filtered search must resolve the
+    allowed recordings BEFORE ranking (see search_notes)."""
+    gen = get_session()
+    try:
+        session = next(gen)
+        return set(session.scalars(select(Recording.id).where(Recording.type == rtype)).all())
+    finally:
+        gen.close()
+
+
 @mcp.tool()
 def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | None = None) -> dict:
     """Semantic search over the notes (transcript segments, best-first).
@@ -152,9 +165,11 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
     source tag, recording_id, session_title, speaker, ts_start/ts_end,
     snippet, distance, plus the recording's type, tags and recorded_at
     from the catalog. Feed recording_id into get_note for the full text.
-    The type/tag filters widen the scanned candidate window until k
-    matches are found or the index is exhausted (bounded by the vec0
-    KNN limit of 4096 candidates per index).
+    With a ``type`` (or tag+type) filter the allowed segments are
+    selected BEFORE ranking — ``type`` is a recording property, so the
+    result never depends on how many nearer segments a wrong pipeline
+    has (a lone far target behind thousands of distractors is still
+    found, exactly).
     """
     q = (query or "").strip()
     if not q:
@@ -191,7 +206,6 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
                 "exec worker python -m worker.backfill_index`"
             )
         indexes: list[tuple[str, Path]] = [(norm, index_path(CFG.vault.path, norm))]
-        total = status["segments"]
     else:
         indexes = iter_indexes(CFG.vault.path)
         if not indexes:
@@ -200,20 +214,12 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
                 "index automatically; run `docker compose exec worker python -m "
                 "worker.backfill_index` for old ones)"
             )
-        total = sum(segment_count(p) for _, p in indexes)
 
-    # Filters can drop candidates, so the KNN window starts wider than k
-    # and EXPANDS until it yields k matches or the universe is exhausted
-    # (a lone far target behind hundreds of near wrong-type segments must
-    # still be found). sqlite-vec caps a single KNN at 4096 candidates
-    # (LIMIT/k = ? on every MATCH query), so exhaustion for oversized
-    # indexes is bounded by that — far beyond any single tag here.
-    _VEC0_KNN_MAX = 4096
-    cap = min(total, _VEC0_KNN_MAX)
-    candidate_k = min(max(k * 4, 200), cap)
-    meta_by_id: dict[str, dict] = {}
-    out: list[dict] = []
-    while True:
+    # One KNN per index (k ≤ 50 ≤ the vec0 LIMIT cap), or — when a type
+    # filter is active — an exact scan over the allowed segments only.
+    # Corrupt/meta-mismatched files skip THAT index with a warning, one
+    # bad file never kills the search.
+    def _collect(collect_one) -> list[dict]:
         hits: list[dict] = []
         for slug, path in indexes:
             meta = read_index_meta(path)
@@ -226,44 +232,46 @@ def search_notes(query: str, k: int = 10, tag: str | None = None, type: str | No
                 )
                 continue
             try:
-                for h in knn_search_path(path, query_vec, k=candidate_k):
+                for h in collect_one(path):
                     h["tag"] = slug
                     hits.append(h)
             except Exception:  # noqa: BLE001 — one corrupt file ≠ a dead search
                 _LOG.warning("mcp search: skipping unreadable index %s", path, exc_info=True)
                 continue
-
         hits.sort(key=lambda h: h["distance"])
-        new_ids = {h["recording_id"] for h in hits} - meta_by_id.keys()
-        if new_ids:
-            meta_by_id.update(_catalog_meta(new_ids))
-        out = []
-        for h in hits:
-            extra = meta_by_id.get(
-                h["recording_id"], {"type": None, "tags": [], "recorded_at": None}
-            )
-            if type is not None and extra["type"] != type:
-                continue
-            out.append(
-                {
-                    "tag": h["tag"],
-                    "recording_id": h["recording_id"],
-                    "session_title": h["session_title"],
-                    "ts_start": h["ts_start"],
-                    "ts_end": h["ts_end"],
-                    "speaker": h["speaker"],
-                    "snippet": h["text"],
-                    "distance": h["distance"],
-                    "type": extra["type"],
-                    "tags": extra["tags"],
-                    "recorded_at": extra["recorded_at"],
-                }
-            )
-            if len(out) >= k:
-                break
-        if len(out) >= k or candidate_k >= cap:
+        return hits
+
+    if type is None:
+        hits = _collect(lambda path: knn_search_path(path, query_vec, k=k))
+    else:
+        allowed_ids = _recording_ids_of_type(type)
+        hits = _collect(
+            lambda path: knn_search_rowids(path, query_vec, segment_rowids_for(path, allowed_ids))
+        )
+
+    meta_by_id = _catalog_meta({h["recording_id"] for h in hits})
+    out: list[dict] = []
+    for h in hits:
+        if len(out) >= k:
             break
-        candidate_k = min(candidate_k * 4, cap)
+        extra = meta_by_id.get(
+            h["recording_id"], {"type": None, "tags": [], "recorded_at": None}
+        )
+        out.append(
+            {
+                "tag": h["tag"],
+                "recording_id": h["recording_id"],
+                "session_title": h["session_title"],
+                "ts_start": h["ts_start"],
+                "ts_end": h["ts_end"],
+                "speaker": h["speaker"],
+                "snippet": h["text"],
+                "distance": h["distance"],
+                "type": extra["type"],
+                "tags": extra["tags"],
+                "recorded_at": extra["recorded_at"],
+            }
+        )
     return {"query": q, "tag": _normalize_tag(tag) if tag is not None else None, "type": type, "k": k, "hits": out}
 
 

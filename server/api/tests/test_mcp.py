@@ -293,9 +293,8 @@ def test_search_type_filter_exhausts_tagged_index(
     client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, k: int
 ) -> None:
     """Many NEAR wrong-type segments must not hide a lone far target of
-    the requested pipeline: the candidate window expands until the match
-    is found or the index is exhausted (review probe: k*4 candidates all
-    `meeting` → old code returned [] for every k)."""
+    the requested pipeline: allowed segments are selected BEFORE
+    ranking, so the result cannot depend on the distractor count."""
     c, mcp_server = client
     transcripts = tmp_path / "transcripts"
     _patch_search_env(c, mcp_server, monkeypatch, transcripts)
@@ -313,6 +312,68 @@ def test_search_type_filter_exhausts_tagged_index(
     out = call_tool(c, "search_notes", {"query": "session", "k": k, "tag": "shared", "type": "ttrpg"})
     assert [h["recording_id"] for h in out["hits"]] == ["target-ttrpg"]
     assert out["hits"][0]["type"] == "ttrpg"
+
+
+# ---------- the vec0 KNN window must NOT bound filtered search (review REJECT #2) ----------
+
+
+@pytest.mark.parametrize("tag", ["shared", None])
+def test_search_type_filter_beyond_vec0_knn_window(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tag: str | None
+) -> None:
+    """4096 nearer wrong-pipeline segments (== the vec0 LIMIT/k cap on a
+    single KNN) + 1 farther target: a wider-window KNN returns [] here.
+    Filtered search ranks ONLY allowed segments, so the target survives
+    — in both tag-scoped and global mode (review boundary probe)."""
+    c, mcp_server = client
+    transcripts = tmp_path / "transcripts"
+    _patch_search_env(c, mcp_server, monkeypatch, transcripts)
+    _mk_recording("near-meeting", "Meeting", ["shared"], type="meeting")
+    _mk_recording("target-ttrpg", "Session", ["shared"], type="ttrpg")
+    rows = [
+        ("near-meeting", "Meeting", float(i), float(i + 1), "spk_0", "wrong pipeline", list(_QVEC))
+        for i in range(4096)
+    ]
+    rows.append(
+        ("target-ttrpg", "Session", 0.0, 1.0, "spk_0", "requested pipeline", [-v for v in _QVEC])
+    )
+    _build_index(transcripts, "shared", rows=rows)
+
+    args: dict = {"query": "session", "k": 1, "type": "ttrpg"}
+    if tag is not None:
+        args["tag"] = tag
+    out = call_tool(c, "search_notes", args)
+    assert [h["recording_id"] for h in out["hits"]] == ["target-ttrpg"]
+
+
+def test_search_type_filter_merges_allowed_chunks(
+    client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An allowed set LARGER than one vec0 chunk (>4096 rowids) spans
+    two exact scans — merged best-first, it must still yield the true
+    global top-k over the requested pipeline."""
+    c, mcp_server = client
+    transcripts = tmp_path / "transcripts"
+    _patch_search_env(c, mcp_server, monkeypatch, transcripts)
+    _mk_recording("near-meeting", "Meeting", ["shared"], type="meeting")
+    _mk_recording("many-ttrpg", "Sessions", ["shared"], type="ttrpg")
+    rows = [
+        ("many-ttrpg", "Sessions", float(i), float(i + 1), "spk_0", "allowed pipeline", list(_QVEC))
+        for i in range(4200)
+    ]
+    rows += [
+        ("near-meeting", "Meeting", float(i), float(i + 1), "spk_0", "wrong pipeline", [-v for v in _QVEC])
+        for i in range(10)
+    ]
+    _build_index(transcripts, "shared", rows=rows)
+
+    out = call_tool(c, "search_notes", {"query": "sessions", "k": 5, "type": "ttrpg"})
+    hits = out["hits"]
+    assert len(hits) == 5
+    assert {h["recording_id"] for h in hits} == {"many-ttrpg"}
+    distances = [h["distance"] for h in hits]
+    assert distances == sorted(distances)
+    assert all(d < 1e-6 for d in distances)  # nearest allowed segments first
 
 
 def test_search_type_filter_exhausts_global_index(
