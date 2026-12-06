@@ -39,6 +39,7 @@
       "alwaysOnTop": true,
       "decorations": false,
       "passthrough": true,
+      "fitContent": true,
       "url": "index.html?orbitkit=mascot"
     },
     "popups": [
