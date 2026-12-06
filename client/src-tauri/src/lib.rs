@@ -122,8 +122,7 @@ pub fn run() {
                 let tray_icon_bytes: &[u8] = include_bytes!("../icons/32x32.png");
 
                 TrayIconBuilder::with_id("transcripter-tray")
-                    .icon(Image::from_bytes(tray_icon_bytes)?)
-                    .icon_as_template(cfg!(target_os = "macos"))
+                    .icon_templated(Image::from_bytes(tray_icon_bytes)?)
                     .tooltip("Transcriptor Maximus")
                     .menu(&menu)
                     .show_menu_on_left_click(false)
