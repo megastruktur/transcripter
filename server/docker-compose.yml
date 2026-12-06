@@ -2,7 +2,7 @@ name: transcripter
 
 services:
   api:
-    image: ghcr.io/megastruktur/transcripter:v0.41.0-api
+    image: ghcr.io/megastruktur/transcripter:main-1542004e-api
     ports:
       # LAN + loopback only — never 0.0.0.0 (Docker publish bypasses UFW).
       - "127.0.0.1:8090:8080"
@@ -23,6 +23,7 @@ services:
       # graph.embed.api_key_env references this when the embed backend is
       # http (LiteLLM) — the api embeds search queries through the same
       # endpoint the worker indexed with. Harmless when unused.
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
       # Vault mode: VAULT_DIR set → the vault is the durable home (meta
       # tree moves there after the pipeline; storage = scratch). Empty →
       # storage mode (legacy, meta stays in /storage).
