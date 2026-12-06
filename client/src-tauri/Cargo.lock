@@ -4129,7 +4129,7 @@ dependencies = [
 
 [[package]]
 name = "transcripter"
-version = "0.41.1"
+version = "0.42.0"
 dependencies = [
  "anyhow",
  "block2",
