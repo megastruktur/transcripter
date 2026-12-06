@@ -16,7 +16,7 @@
     "@sveltejs/adapter-static": "^3.0.0",
     "@sveltejs/kit": "^2.0.0",
     "@sveltejs/vite-plugin-svelte": "^4.0.0",
-    "@tauri-apps/cli": "^2.0.0",
+    "@tauri-apps/cli": "2.13.0",
     "svelte": "^5.0.0",
     "svelte-check": "^4.0.0",
     "typescript": "^5.5.0",
@@ -25,7 +25,7 @@
   "dependencies": {
     "@dagrejs/dagre": "^3.1.1",
     "@orbitkit/ui": "github:megastruktur/orbitkit#v0.4.0&path:packages/orbitkit",
-    "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/api": "2.13.0",
     "@xyflow/svelte": "^1.6.6",
     "dompurify": "^3.4.14",
     "marked": "^18.0.11"
