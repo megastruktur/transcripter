@@ -116,6 +116,65 @@ def index_status(transcripts_root: Path, tag: str) -> dict[str, Any] | None:
         db.close()
 
 
+def segment_rowids_for(path: Path, allowed: set[str]) -> list[int]:
+    """Rowids of the index whose recording_id ∈ ``allowed`` (plain meta
+    read; order irrelevant — ``knn_search_rowids`` scores every rowid
+    exactly once). Filtered search selects segments by their RECORDING
+    before any ranking: ``type`` is a recording property, and a
+    wider-window KNN silently loses lone allowed targets behind many
+    nearer wrong-pipeline segments."""
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = db.execute("SELECT rowid, recording_id FROM segments_meta").fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        db.close()
+    return [rowid for rowid, rid in rows if rid in allowed]
+
+
+# vec0 refuses a KNN without LIMIT or ``k = ?`` and caps both at 4096,
+# and a SINGLETON ``rowid IN`` list returns nothing (quirk) — so
+# filtered scans run in disjoint ≤4096-rowid chunks with k = list size,
+# padding singletons with a duplicate rowid.
+_KNN_CHUNK = 4096
+
+
+def knn_search_rowids(path: Path, query_vec: list[float], rowids: list[int]) -> list[dict[str, Any]]:
+    """Exact distances for EXACTLY the given segment rowids — the
+    filtered-search read path (see ``segment_rowids_for``). Chunks are
+    disjoint so every allowed segment is scored once; chunks merge
+    best-first under the same vec0 distance, so the merged result is
+    the true ranking over the allowed set regardless of chunking."""
+    out: list[dict[str, Any]] = []
+    import sqlite_vec
+
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        db.enable_load_extension(True)
+        sqlite_vec.load(db)
+        db.enable_load_extension(False)
+        for i in range(0, len(rowids), _KNN_CHUNK):
+            chunk = rowids[i : i + _KNN_CHUNK]
+            in_list = chunk if len(chunk) > 1 else [chunk[0], chunk[0]]
+            placeholders = ",".join("?" * len(in_list))
+            rows = db.execute(
+                "SELECT m.recording_id, m.session_title, m.ts_start, m.ts_end, "
+                "m.speaker, m.text, distance "
+                "FROM segments JOIN segments_meta AS m ON segments.rowid = m.rowid "
+                f"WHERE embedding MATCH ? AND segments.rowid IN ({placeholders}) "
+                "AND k = ? ORDER BY distance",
+                (_f32(query_vec), *in_list, len(in_list)),
+            ).fetchall()
+            out.extend(_hit(r) for r in rows)
+    finally:
+        db.close()
+    return out
+
+
 def iter_indexes(transcripts_root: Path) -> list[tuple[str, Path]]:
     """Every index file under ``<transcripts>/indexes/`` as
     ``(slug, path)``, sorted by slug — the global search's universe.

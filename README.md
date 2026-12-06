@@ -682,6 +682,59 @@ Quick check:
 curl -s -H "Authorization: Bearer $TRANSCRIPTER_TOKEN" http://localhost:8090/recordings
 ```
 
+### MCP: agent search (`/mcp`)
+
+The same API process speaks Model Context Protocol at `/mcp` (streamable
+HTTP, stateless, JSON responses — one bearer-guarded endpoint like every
+other route), so agents can search the notes without REST plumbing.
+Read-only tools over the same primitives as the HTTP routes:
+
+| Tool            | What it does                                                             |
+| --------------- | ------------------------------------------------------------------------ |
+| `search_notes`  | semantic KNN over transcript segments — global cross-tag or `tag`-scoped, optional `type` (pipeline slug) filter; every hit carries the source tag, `recording_id`, speaker/timestamps, snippet, distance + the recording's `type`, `tags`, `recorded_at` |
+| `list_tags`     | tag groups (recordings counts, registry state, per-tag context)           |
+| `list_types`    | pipelines: distinct `recordings.type` counts joined with the profiles registry (`null` = built-in default pipeline) |
+| `get_note`      | one recording's catalog row + exported vault note + transcript            |
+
+Typical loop: `search_notes` → `get_note` with a hit's `recording_id`.
+Search requires built indexes (new recordings index automatically; old
+ones: `docker compose exec worker python -m worker.backfill_index`).
+
+Agent/planner profile config — Hermes uses an `mcp_servers:` YAML
+mapping (official reference: `website/docs/reference/mcp-config-reference.md`
+in NousResearch/hermes-agent), not the Claude-style `mcpServers` JSON.
+In the planner profile's `config.yaml`:
+
+```yaml
+mcp_servers:
+  transcripter-notes:
+    url: "http://<server-LAN-IP>:8090/mcp"
+    headers:
+      Authorization: "Bearer ${TRANSCRIPTER_TOKEN}"
+```
+
+`${TRANSCRIPTER_TOKEN}` resolves from the profile's secret scope — put
+the actual value in the profile's `.env` (e.g. `~/.hermes/.env`), never
+inline it in the config. An unset variable fails the connect closed
+with the variable named (a literal `${VAR}` in a header is a guaranteed
+401). After deploying the API, verify from the planner profile: tool
+discovery shows `search_notes`/`list_tags`/`list_types`/`get_note` and a
+real query returns hits.
+
+Other MCP clients take the same endpoint in their native shape, e.g.
+Claude-style JSON:
+
+```json
+{
+  "mcpServers": {
+    "transcripter-notes": {
+      "url": "http://<server-LAN-IP>:8090/mcp",
+      "headers": { "Authorization": "Bearer <TRANSCRIPTER_TOKEN>" }
+    }
+  }
+}
+```
+
 ## End-to-end smoke test
 
 ```bash

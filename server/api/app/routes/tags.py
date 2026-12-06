@@ -1478,23 +1478,23 @@ def _serialize_tagdef(row: TagDef, count: int) -> dict:
     }
 
 
-@router.get("")
-def list_tags(request: Request, session: Session = Depends(get_session)) -> dict:
-    """Distinct free tags with recording counts (Phase 0): the source for
-    the client's tag suggestions. Counts include recordings in ANY state
-    (a tag on an uploading capture is real user intent) — ordering is
-    count DESC then tag ASC so the UI shows popular tags first and the
-    tail is deterministic. Dialect split mirrors worker digest
-    ``_select_recordings``: Postgres unnests the TEXT[], SQLite explodes
-    the JSON array (tests).
+def tag_groups(session: Session) -> list[dict]:
+    """Distinct free tags with recording counts + registry state — one
+    helper for the GET /tags route and the MCP ``list_tags`` tool (the
+    route drops ``context``; the MCP tool keeps it). Counts include
+    recordings in ANY state (a tag on an uploading capture is real user
+    intent) — ordering is count DESC then tag ASC so the UI shows
+    popular tags first and the tail is deterministic. Dialect split
+    mirrors worker digest ``_select_recordings``: Postgres unnests the
+    TEXT[], SQLite explodes the JSON array (tests).
 
     Registry union (tag registry feature): tag_defs rows are merged in —
     a registered tag with ZERO recordings still lists (created from the
     Tags page ahead of any capture). Registry-only entries sort last
     (count 0) in tag ASC order. ``registered``/``vocabulary_count``
-    carry the registry state so the client can badge them.
+    carry the registry state so the client can badge them; ``context``
+    carries the registry's per-tag description ("" when unset).
     """
-
     dialect_name = session.get_bind().dialect.name
     if dialect_name == "postgresql":
         rows = session.execute(
@@ -1518,19 +1518,43 @@ def list_tags(request: Request, session: Session = Depends(get_session)) -> dict
     # Registry overlay: all tag_defs rows not already in the derived set
     # append with count 0; those in both keep the derived count.
     defs = {
-        d.name: (len(d.vocabulary or [])) for d in session.execute(select(TagDef)).scalars().all()
+        d.name: (len(d.vocabulary or []), d.context or "")
+        for d in session.execute(select(TagDef)).scalars().all()
     }
     items: list[dict] = []
     for entry in derived:
+        vcount, context = defs.get(entry["tag"], (0, ""))
         items.append(
             {
                 "tag": entry["tag"],
                 "count": entry["count"],
                 "registered": entry["tag"] in defs,
-                "vocabulary_count": defs.get(entry["tag"], 0),
+                "vocabulary_count": vcount,
+                "context": context,
             }
         )
-    for name, vcount in sorted(defs.items()):
+    for name, (vcount, context) in sorted(defs.items()):
         if name not in {e["tag"] for e in derived}:
-            items.append({"tag": name, "count": 0, "registered": True, "vocabulary_count": vcount})
-    return {"items": items}
+            items.append(
+                {
+                    "tag": name,
+                    "count": 0,
+                    "registered": True,
+                    "vocabulary_count": vcount,
+                    "context": context,
+                }
+            )
+    return items
+
+
+@router.get("")
+def list_tags(request: Request, session: Session = Depends(get_session)) -> dict:
+    """Distinct free tags with recording counts (Phase 0): the source for
+    the client's tag suggestions. See ``tag_groups`` — same semantics;
+    the HTTP response stays without the registry ``context`` (the MCP
+    tool surfaces it to agents)."""
+    return {
+        "items": [
+            {k: v for k, v in item.items() if k != "context"} for item in tag_groups(session)
+        ]
+    }
